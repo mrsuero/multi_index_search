@@ -1,24 +1,23 @@
 """
-master.py — FastAPI Gateway + RPC Orchestrator (v4 — final)
+master.py -- FastAPI Gateway + RPC Orchestrator (v4 -- final)
 
 FIX v4:
-1. [THREAD-SAFETY] Lock trong call_system() serialize toàn bộ request →
-   request thứ 2 phải chờ request thứ 1 xong (kể cả 5s timeout) mới chạy.
-   FIX: Mỗi request tạo channel riêng từ connection pool. Channel không
-   thread-safe nhưng connection thì có thể share được. Mỗi RPC session
-   dùng channel độc lập → không cần lock, không serialize.
+1. [THREAD-SAFETY] Lock in call_system() serialized all requests ->
+   request #2 had to wait for request #1 to finish (including the 5s timeout).
+   FIX: Each request creates its own channel from the connection pool. Channels
+   are not thread-safe but connections can be shared. Each RPC session uses an
+   independent channel -> no lock needed, no serialization.
 
-2. [RACE CONDITION] _ensure_connected() trong v3 có race condition: nếu 2
-   thread đồng thời thấy connection closed, cả 2 gọi _connect() → thread
-   thứ 2 close connection thread thứ 1 vừa tạo.
-   FIX: Wrap _ensure_connected() bằng threading.Lock chỉ ở tầng connection
-   (không phải tầng request), tách biệt với RPC logic.
+2. [RACE CONDITION] _ensure_connected() in v3 had a race condition: if 2
+   threads simultaneously detected a closed connection, both called _connect()
+   -> thread #2 closed the connection thread #1 had just created.
+   FIX: Wrap _ensure_connected() with a threading.Lock only at the connection
+   level (not the request level), decoupled from RPC logic.
 
-3. [CLEANUP] Loại bỏ retry trong create_dispute() — retry RPC khi timeout
-   không có tác dụng vì nếu worker không chạy, lần 2 cũng timeout. Thay
-   vào đó trả về 504 ngay với message rõ ràng hơn.
+3. [CLEANUP] Removed retry in create_dispute() -- retrying RPC on timeout has
+   no effect because if the worker is not running, the second attempt also
+   times out. Instead, return 504 immediately with a clearer message.
 """
-
 import pika
 import json
 import time
@@ -45,7 +44,7 @@ from config import (
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+    format="%(asctime)s [%(levelname)s] %(name)s -- %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("master")
@@ -63,8 +62,8 @@ ELASTICSEARCH_HOST = os.getenv("ELASTICSEARCH_HOST", ELASTICSEARCH_HOST_DEFAULT)
 
 if not os.getenv("GEMINI_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
     raise RuntimeError(
-        "Thiếu GEMINI_API_KEY hoặc GOOGLE_API_KEY. "
-        "Ví dụ: export GEMINI_API_KEY='your-key'"
+        "Missing GEMINI_API_KEY or GOOGLE_API_KEY. "
+        "Example: export GEMINI_API_KEY='your-key'"
     )
 
 gemini_client = genai.Client(http_options={"api_version": "v1"})
@@ -82,20 +81,17 @@ def _make_rabbitmq_connection() -> pika.BlockingConnection:
     )
 
 
-# ---------------------------------------------------------------------------
-# RPC SESSION — mỗi request tạo 1 instance, dùng channel riêng
-# ---------------------------------------------------------------------------
+
 class RPCSession:
     """
-    Thay thế MasterRPCManager cũ.
+    Replaces the old MasterRPCManager.
 
-    Khác biệt then chốt so với v3:
-    - Không dùng Lock toàn bộ call_system() → không serialize request.
-    - Mỗi session tạo channel riêng từ connection pool.
-    - Channel đóng ngay sau khi dùng xong (finally block).
-    - corr_id và responses là state cục bộ của instance → thread-safe by design.
+    Key differences from v3:
+    - No lock wrapping call_system() -> requests are not serialized.
+    - Each session creates its own channel from the connection pool.
+    - Channel is closed immediately after use (finally block).
+    - corr_id and responses are instance-local state -> thread-safe by design.
     """
-
     def __init__(self, trace_id: str):
         self.trace_id   = trace_id
         self.conn       = _make_rabbitmq_connection()
@@ -141,7 +137,7 @@ class RPCSession:
         worker_name = data.get("worker")
         payload     = data.get("result") if "result" in data else data.get("data")
         self.responses[worker_name] = payload
-        logger.info("[%s] ← %s (%d/2)", self.trace_id, worker_name, len(self.responses))
+        logger.info("[%s] <- %s (%d/2)", self.trace_id, worker_name, len(self.responses))
 
     def call(self, order_id: str, user_complaint: str) -> dict:
         dispute_id = f"DISPUTE_{int(time.time())}"
@@ -161,39 +157,35 @@ class RPCSession:
             ),
             body=json.dumps(payload),
         )
-        logger.info("[%s] → Publish %s", self.trace_id, dispute_id)
+        logger.info("[%s] -> Publish %s", self.trace_id, dispute_id)
 
         start = time.time()
         try:
             while len(self.responses) < 2:
                 if time.time() - start > RPC_TIMEOUT_SECONDS:
                     raise TimeoutError(
-                        f"Timeout {RPC_TIMEOUT_SECONDS}s — nhận "
-                        f"{len(self.responses)}/2 response. "
-                        "Kiểm tra worker_order.py và worker_policy.py đã chạy chưa."
+                        f"Timeout {RPC_TIMEOUT_SECONDS}s -- received "
+                        f"{len(self.responses)}/2 responses. "
+                        "Check that worker_order.py and worker_policy.py are running."
                     )
                 self.conn.process_data_events(time_limit=0.1)
                 time.sleep(0.05)
         finally:
-            # Đóng channel (không đóng connection vì thuộc về pool)
+            # Close channel (do not close connection as it belongs to the pool)
             if self.channel.is_open:
                 self.channel.close()
             if self.conn.is_open:
                 self.conn.close()
 
         elapsed = round(time.time() - start, 3)
-        logger.info("[%s] Gom đủ 2 response sau %ss", self.trace_id, elapsed)
+        logger.info("[%s] Collected 2 responses after %ss", self.trace_id, elapsed)
         return self.responses
 
-
-# ---------------------------------------------------------------------------
-# HEALTH CHECK
-# ---------------------------------------------------------------------------
 @app.get("/health")
 def health_check():
     """
-    Kiểm tra 4 thành phần: Elasticsearch, RabbitMQ pool, Workers, DLQ backlog.
-    HTTP 200 nếu tất cả healthy, HTTP 503 nếu có thành phần down.
+    Checks 4 components: Elasticsearch, RabbitMQ pool, Workers, DLQ backlog.
+    HTTP 200 if all healthy, HTTP 503 if any component is down.
     """
     status = {}
     is_ok  = True
@@ -267,7 +259,7 @@ def health_check():
         status["dead_letter_queues"] = {
             "order_dlq":  {"pending": od_count},
             "policy_dlq": {"pending": pd_count},
-            "warning":    f"{total} message lỗi trong DLQ" if total > 0 else "sạch",
+            "warning":    f"{total} failed messages in DLQ" if total > 0 else "clean",
         }
     except Exception as e:
         status["dead_letter_queues"] = {"status": "unknown", "error": str(e)}
@@ -282,30 +274,30 @@ def health_check():
 # ---------------------------------------------------------------------------
 def _judge_with_gemini(user_complaint: str, order_res: dict, policy_res) -> dict:
     prompt = f"""
-Bạn là Trọng tài thông minh xử lý khiếu nại của sàn TMĐT Việt Nam.
-Dưới đây là thông tin ca khiếu nại được hệ thống phân tán thu thập từ Elasticsearch:
+You are an intelligent arbitrator handling dispute cases for an e-commerce platform.
+Below is the dispute case information collected by the distributed system from Elasticsearch:
 
-- LÝ DO KHÁCH KHIẾU NẠI: "{user_complaint}"
-- THÔNG TIN ĐƠN HÀNG: {json.dumps(order_res, ensure_ascii=False)}
-- QUY ĐỊNH ĐỔI TRẢ ÁP DỤNG: {json.dumps(policy_res, ensure_ascii=False)}
+- CUSTOMER COMPLAINT REASON: "{user_complaint}"
+- ORDER INFORMATION: {json.dumps(order_res, ensure_ascii=False)}
+- APPLICABLE RETURN POLICY: {json.dumps(policy_res, ensure_ascii=False)}
 
-Nhiệm vụ:
-1. Đối chiếu purchase_date với hôm nay ({SIMULATED_TODAY}) — quá 7 ngày thì từ chối.
-2. Đối chiếu lý do khiếu nại với quy định ngành hàng — không hợp lệ thì từ chối.
-3. Nếu đơn có status CANCELLED thì từ chối (đơn đã hủy không đổi trả được).
+Tasks:
+1. Compare purchase_date with today ({SIMULATED_TODAY}) -- reject if more than 7 days have passed.
+2. Compare the complaint reason against the product category policy -- reject if not valid.
+3. If the order status is CANCELLED, reject it (cancelled orders cannot be returned).
 
-BẮT BUỘC trả về JSON thuần, không markdown, không giải thích ngoài JSON:
+You MUST return pure JSON only, no markdown, no explanation outside JSON:
 {{
-    "decision": "APPROVED" hoặc "REJECTED",
-    "reason": "Giải thích chi tiết bằng tiếng Việt"
+    "decision": "APPROVED" or "REJECTED",
+    "reason": "Detailed explanation in English"
 }}
 """
     try:
         chat     = gemini_client.chats.create(model="gemini-2.5-flash")
         response = chat.send_message(prompt)
     except Exception as e:
-        logger.error("Lỗi Gemini API: %s", e, exc_info=True)
-        raise HTTPException(status_code=502, detail="Lỗi khi gọi Gemini API. Thử lại sau.")
+        logger.error("Gemini API error: %s", e, exc_info=True)
+        raise HTTPException(status_code=502, detail="Error calling Gemini API. Please try again.")
 
     raw_text        = response.text.strip()
     match           = re.search(r"\{.*\}", raw_text, re.DOTALL)
@@ -314,8 +306,8 @@ BẮT BUỘC trả về JSON thuần, không markdown, không giải thích ngo�
     try:
         return json.loads(clean_json_text)
     except json.JSONDecodeError:
-        logger.error("AI JSON không hợp lệ. Raw: %s", raw_text[:300])
-        raise HTTPException(status_code=500, detail="AI trả về kết quả không hợp lệ.")
+        logger.error("Invalid AI JSON. Raw: %s", raw_text[:300])
+        raise HTTPException(status_code=500, detail="AI returned an invalid response.")
 
 
 # ---------------------------------------------------------------------------
@@ -323,11 +315,23 @@ BẮT BUỘC trả về JSON thuần, không markdown, không giải thích ngo�
 # ---------------------------------------------------------------------------
 @app.post("/api/dispute")
 def create_dispute(order_id: str, user_complaint: str):
+    # --- DATA VALIDATION ---
+    if len(order_id.strip()) < 5:
+        raise HTTPException(
+            status_code=422,
+            detail="order_id must be at least 5 characters long.",
+        )
+    if len(user_complaint.strip()) < 5:
+        raise HTTPException(
+            status_code=422,
+            detail="user_complaint must be at least 5 characters long.",
+        )
+
     trace_id = str(uuid.uuid4())[:8]
-    logger.info("[%s] Nhận khiếu nại | order=%s", trace_id, order_id)
+    logger.info("[%s] Received dispute | order=%s", trace_id, order_id)
 
     try:
-        # Bước 1: RPC — mỗi request tạo RPCSession riêng với channel riêng
+        # Step 1: RPC -- each request creates its own RPCSession with its own channel
         session         = RPCSession(trace_id=trace_id)
         aggregated_data = session.call(order_id, user_complaint)
 
@@ -341,14 +345,14 @@ def create_dispute(order_id: str, user_complaint: str):
         )
 
         if isinstance(order_res, dict) and "error" in order_res:
-            logger.warning("[%s] Không tìm thấy đơn → REJECTED", trace_id)
+            logger.warning("[%s] Order not found -> REJECTED", trace_id)
             return {
                 "status":      "PROCESSING_COMPLETE",
                 "trace_id":    trace_id,
                 "ai_judgment": {"decision": "REJECTED", "reason": order_res["error"]},
             }
 
-        # Bước 2: Gemini phán quyết
+        # Step 2: Gemini verdict
         ai_decision = _judge_with_gemini(user_complaint, order_res, policy_res)
         logger.info("[%s] decision=%s", trace_id, ai_decision.get("decision"))
 
@@ -363,8 +367,8 @@ def create_dispute(order_id: str, user_complaint: str):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("[%s] Lỗi không xác định: %s", trace_id, e, exc_info=True)
-        raise HTTPException(status_code=500, detail="Lỗi nội bộ hệ thống.")
+        logger.error("[%s] Unexpected error: %s", trace_id, e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal system error.")
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +377,7 @@ def create_dispute(order_id: str, user_complaint: str):
 @app.get("/api/dlq")
 def get_dlq_messages(queue: str = "order_dlq", limit: int = 10):
     if queue not in ("order_dlq", "policy_dlq"):
-        raise HTTPException(status_code=400, detail="queue phải là order_dlq hoặc policy_dlq")
+        raise HTTPException(status_code=400, detail="queue must be order_dlq or policy_dlq")
     try:
         conn    = _make_rabbitmq_connection()
         channel = conn.channel()
@@ -398,10 +402,10 @@ def get_dlq_messages(queue: str = "order_dlq", limit: int = 10):
             conn.close()
         return {"queue": queue, "message_count": len(messages), "messages": messages}
     except Exception as e:
-        logger.error("Lỗi đọc DLQ: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail="Lỗi đọc Dead Letter Queue.")
+        logger.error("Error reading DLQ: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Error reading Dead Letter Queue.")
 
 
 if __name__ == "__main__":
-    logger.info("Master API Server khởi động tại http://localhost:8000")
+    logger.info("Master API Server starting at http://localhost:8000")
     uvicorn.run(app, host="0.0.0.0", port=8000)

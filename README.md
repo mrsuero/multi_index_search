@@ -1,28 +1,28 @@
 # Distributed Dispute Management System
 
-Hệ thống mô phỏng quy trình xử lý khiếu nại/đổi trả theo kiến trúc phân tán. Dự án gồm một API trung tâm, hai worker chuyên trách, lớp dữ liệu mẫu trên Elasticsearch, hàng đợi RabbitMQ, và giao diện Streamlit để người dùng gửi ca khiếu nại và theo dõi kết quả.
+A simulation of a distributed return and dispute processing pipeline. The project includes a central API gateway, two specialized workers, sample data on Elasticsearch, a RabbitMQ message queue, and a Streamlit interface for users to submit dispute cases and track results.
 
-Khi demo, nên chạy toàn bộ trên 1 máy để ổn định: RabbitMQ và Elasticsearch chạy bằng Docker, còn `master.py`, `worker_order.py`, `worker_policy.py` và `app.py` chạy ở các terminal riêng.
+For demo purposes, run everything on a single machine for stability: RabbitMQ and Elasticsearch run via Docker, while `master.py`, `worker_order.py`, `worker_policy.py`, and `app.py` run in separate terminals.
 
-## Kiến trúc
+## Architecture
 
-- `master.py`: FastAPI gateway nhận yêu cầu, phát message vào RabbitMQ, gom phản hồi từ các worker, rồi gọi Gemini để đưa ra phán quyết cuối cùng.
-- `worker_order.py`: Worker tra cứu thông tin đơn hàng từ Elasticsearch.
-- `worker_policy.py`: Worker tra cứu chính sách đổi trả trực tiếp từ Elasticsearch, ưu tiên dò theo category rồi match nội dung chính sách.
-- `setup_db.py`: Tạo index và nạp dữ liệu mẫu vào Elasticsearch.
-- `app.py`: Giao diện Streamlit cho customer/admin.
-- `config.py`: Cấu hình RabbitMQ dùng chung, bao gồm exchange, queue và dead-letter queue.
+- `master.py`: FastAPI gateway that receives requests, publishes messages to RabbitMQ, aggregates responses from workers, then calls Gemini to deliver a final verdict.
+- `worker_order.py`: Worker that looks up order metadata from Elasticsearch.
+- `worker_policy.py`: Worker that looks up return policies directly from Elasticsearch, prioritizing category matching before falling back to full-text policy content search.
+- `setup_db.py`: Creates indices and loads sample data into Elasticsearch.
+- `app.py`: Streamlit interface for customers and admins.
+- `config.py`: Shared RabbitMQ configuration including exchanges, queues, and dead-letter queues.
 
-## Yêu cầu
+## Requirements
 
-- Python 3.10+.
-- RabbitMQ đang chạy cục bộ hoặc có thể truy cập từ máy bạn.
-- Elasticsearch đang chạy, mặc định tại `http://localhost:9200`.
-- Một API key cho Gemini qua `GEMINI_API_KEY` hoặc `GOOGLE_API_KEY`.
+- Python 3.10+
+- RabbitMQ running locally or accessible from your machine
+- Elasticsearch running, default at `http://localhost:9200`
+- An API key for Gemini via `GEMINI_API_KEY` or `GOOGLE_API_KEY`
 
-## Cài đặt
+## Installation
 
-Tạo môi trường ảo và cài dependency cần thiết:
+Create a virtual environment and install the required dependencies:
 
 ```bash
 python -m venv .venv
@@ -30,17 +30,17 @@ python -m venv .venv
 pip install fastapi uvicorn streamlit requests pika elasticsearch google-genai llama-index llama-index-vector-stores-elasticsearch
 ```
 
-Nếu dự án của bạn đã có file requirements riêng, có thể dùng `pip install -r requirements.txt` thay cho lệnh trên.
+If the project already has a requirements file, you can use `pip install -r requirements.txt` instead.
 
-## Biến môi trường
+## Environment Variables
 
-Thiết lập các biến sau nếu cần đổi giá trị mặc định:
+Set the following variables if you need to override the defaults:
 
-- `GEMINI_API_KEY` hoặc `GOOGLE_API_KEY`
-- `RABBITMQ_HOST` mặc định là `localhost`
-- `ELASTICSEARCH_HOST` mặc định là `http://localhost:9200`
+- `GEMINI_API_KEY` or `GOOGLE_API_KEY`
+- `RABBITMQ_HOST` — default: `localhost`
+- `ELASTICSEARCH_HOST` — default: `http://localhost:9200`
 
-Ví dụ trên PowerShell:
+Example on PowerShell:
 
 ```powershell
 $env:GEMINI_API_KEY="your-api-key"
@@ -48,81 +48,87 @@ $env:RABBITMQ_HOST="localhost"
 $env:ELASTICSEARCH_HOST="http://localhost:9200"
 ```
 
-## Khởi tạo dữ liệu
+## Database Initialization
 
-Chạy script khởi tạo Elasticsearch trước khi chạy worker hoặc API:
+Run the setup script before starting any workers or the API:
 
 ```bash
 python setup_db.py
 ```
 
-Script này sẽ xóa và tạo lại 2 index:
+This script deletes and recreates 2 indices:
 
 - `orders_metadata`
 - `return_policies`
 
-## Chạy hệ thống
+## Running the System
 
-Khuyến nghị demo: chạy trên 1 máy với nhiều terminal riêng.
+Recommended for demo: run on a single machine using multiple separate terminals.
 
-Chuẩn bị trước:
-- Docker đang chạy RabbitMQ và Elasticsearch.
-- Mở 4 terminal cho `worker_order.py`, `worker_policy.py`, `master.py` và `app.py`.
+Prerequisites:
+- Docker running RabbitMQ and Elasticsearch.
+- 4 terminals open for `worker_order.py`, `worker_policy.py`, `master.py`, and `app.py`.
 
-Mở các tiến trình theo thứ tự sau:
+Start processes in the following order:
 
-1. Chạy worker đơn hàng:
+**1. Start the order worker:**
 
 ```bash
 python worker_order.py
 ```
 
-2. Chạy worker chính sách:
+**2. Start the policy worker:**
 
 ```bash
 python worker_policy.py
 ```
 
-3. Chạy API trung tâm:
+**3. Start the central API:**
 
 ```bash
 uvicorn master:app --reload --host 127.0.0.1 --port 8000
 ```
 
-4. Chạy giao diện Streamlit:
+**4. Start the Streamlit interface:**
 
 ```bash
 streamlit run app.py
 ```
 
-Nếu muốn kiểm tra hệ thống nhanh, mở thêm:
-- `http://127.0.0.1:8000/docs` để xem API.
-- `http://localhost:15672` để xem RabbitMQ Management.
+For a quick system check, also open:
+- `http://127.0.0.1:8000/docs` — FastAPI Swagger UI
+- `http://localhost:15672` — RabbitMQ Management Dashboard
 
-## Luồng xử lý
+## Processing Flow
 
-1. Người dùng nhập mã đơn hàng và lý do khiếu nại trên Streamlit.
-2. `app.py` gửi request tới `master.py`.
-3. Master phát message vào RabbitMQ fanout exchange.
-4. `worker_order.py` và `worker_policy.py` xử lý song song.
-5. Master gom phản hồi, gọi Gemini để tổng hợp phán quyết, rồi trả kết quả về frontend.
-6. Nếu worker lỗi hoặc timeout, message có thể được đẩy vào dead-letter queue để kiểm tra sau.
+1. User enters an order code and complaint reason in Streamlit.
+2. `app.py` sends the request to `master.py`.
+3. Master publishes a message to the RabbitMQ fanout exchange.
+4. `worker_order.py` and `worker_policy.py` process the message in parallel.
+5. Master aggregates responses, calls Gemini to produce a verdict, and returns the result to the frontend.
+6. If a worker fails or times out, the message may be pushed to the dead-letter queue for later inspection.
 
-## Các endpoint chính
+## API Endpoints
 
-- `POST /api/dispute`: nhận ca khiếu nại và trả kết quả xử lý.
-- `GET /api/dlq`: xem message trong dead-letter queue cho admin.
-- `GET /health`: kiểm tra trạng thái Elasticsearch, RabbitMQ, worker và DLQ.
+- `POST /api/dispute` — Submit a dispute case and receive the processing result.
+- `GET /api/dlq` — Inspect messages in the dead-letter queue (admin only).
+- `GET /health` — Check the status of Elasticsearch, RabbitMQ, workers, and DLQ.
 
-## Gợi ý kiểm tra nhanh
+## Validation Rules
 
-- `http://127.0.0.1:8000/docs` để xem Swagger UI của FastAPI.
-- `http://localhost:15672` để xem RabbitMQ Management nếu bạn đã bật plugin quản trị.
-- `http://localhost:9200` để kiểm tra Elasticsearch.
+- `order_id` must be at least 5 characters long.
+- `user_complaint` must be at least 5 characters long.
+- Both fields are validated at the frontend (Streamlit) and enforced again at the backend (FastAPI, HTTP 422).
 
-## Ghi chú
+## Quick Reference URLs
 
-- Dữ liệu mẫu trong `setup_db.py` có các mã đơn `ORD001` đến `ORD006`.
-- `worker_policy.py` hiện dùng truy vấn Elasticsearch trực tiếp để ổn định khi demo, tránh phụ thuộc vào embedding model.
-- Mốc thời gian giả lập dùng chung được khai báo trong `config.py` để tránh lệch dữ liệu giữa các module.
-- Nếu bạn đổi host/port mặc định, hãy cập nhật biến môi trường tương ứng trước khi chạy các tiến trình.
+- `http://127.0.0.1:8000/docs` — FastAPI Swagger UI
+- `http://localhost:15672` — RabbitMQ Management (requires management plugin)
+- `http://localhost:9200` — Elasticsearch
+
+## Notes
+
+- Sample data in `setup_db.py` contains order codes `ORD001` through `ORD006`.
+- `worker_policy.py` uses direct Elasticsearch queries for demo stability, avoiding dependency on an embedding model.
+- The shared simulated date is declared once in `config.py` to prevent time inconsistencies across modules.
+- If you change any default host or port, update the corresponding environment variable before starting the processes.

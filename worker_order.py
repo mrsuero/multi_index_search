@@ -1,21 +1,21 @@
 """
-worker_order.py — Worker tra cứu metadata đơn hàng từ Elasticsearch
-THÊM MỚI: basic_nack khi xử lý lỗi nghiêm trọng
+worker_order.py -- Worker that looks up order metadata from Elasticsearch
+NEW: basic_nack on critical errors
 ─────────────────────────────────────────────────
-Khi Elasticsearch hoàn toàn không kết nối được (không phải "không tìm thấy đơn"
-mà là lỗi hạ tầng thực sự), dùng basic_nack(requeue=False) thay vì ack.
-→ RabbitMQ chuyển message sang order_dlq để giữ lại cho việc debug/retry sau.
-Phân biệt 2 loại lỗi:
-  - "Không tìm thấy mã đơn" → vẫn ACK bình thường, trả error về Master
-    (đây là kết quả hợp lệ, không phải lỗi hệ thống)
-  - "Elasticsearch connection error" → NACK, đẩy vào DLQ
-    (đây là lỗi hạ tầng, cần giữ lại để retry)
+When Elasticsearch is completely unreachable (not "order not found" but a real
+infrastructure failure), use basic_nack(requeue=False) instead of ack.
+-> RabbitMQ routes the message to order_dlq to preserve it for debugging/retry.
+Two types of errors are distinguished:
+  - "Order code not found" -> still ACK normally, return error to Master
+    (this is a valid result, not a system error)
+  - "Elasticsearch connection error" -> NACK, push to DLQ
+    (this is an infrastructure failure that needs to be preserved for retry)
 FIX (v3):
-1. [RELIABILITY] Thêm retry loop khi khởi động kết nối RabbitMQ — tương tự
-                 pattern trong worker_policy.py. Trước đây nếu RabbitMQ chưa
-                 sẵn sàng (ví dụ Docker container khởi động chậm), worker
-                 crash ngay lập tức mà không thử lại.
-2. [REFACTOR] Import constants từ config.py thay vì hardcode.
+1. [RELIABILITY] Added retry loop on startup for RabbitMQ connection -- similar
+                 pattern to worker_policy.py. Previously, if RabbitMQ was not
+                 ready (e.g. Docker container starting slowly), the worker
+                 crashed immediately without retrying.
+2. [REFACTOR] Import constants from config.py instead of hardcoding.
 """
 import pika
 import json
@@ -29,7 +29,7 @@ def callback(ch, method, properties, body):
     data       = json.loads(body.decode())
     dispute_id = data.get("dispute_id")
     order_id   = data.get("order_id")
-    print(f"\n[Worker Order] 📦 Xử lý ca: {dispute_id} | Mã đơn: {order_id}")
+    print(f"\n[Worker Order] Processing case: {dispute_id} | Order code: {order_id}")
     infrastructure_error = False
     try:
         response = es_client.search(
@@ -39,26 +39,26 @@ def callback(ch, method, properties, body):
         hits = response["hits"]["hits"]
         if hits:
             es_result = hits[0]["_source"]
-            print(f"[Worker Order] ✅ Tìm thấy: {es_result}")
+            print(f"[Worker Order] Found: {es_result}")
         else:
-            # Không tìm thấy đơn → kết quả hợp lệ, không phải lỗi hệ thống
-            es_result = {"error": f"Mã đơn hàng '{order_id}' không tồn tại trong hệ thống!"}
-            print(f"[Worker Order] ⚠️ Không tìm thấy mã đơn: {order_id}")
+            # Order not found -> valid result, not a system error
+            es_result = {"error": f"Order code '{order_id}' does not exist in the system!"}
+            print(f"[Worker Order] Order code not found: {order_id}")
     except ESConnectionError as e:
-        # Lỗi kết nối ES → lỗi hạ tầng thực sự → cần đẩy vào DLQ
-        es_result = {"error": f"Elasticsearch không khả dụng: {str(e)}"}
+        # ES connection error -> real infrastructure failure -> push to DLQ
+        es_result = {"error": f"Elasticsearch unavailable: {str(e)}"}
         infrastructure_error = True
-        print(f"[Worker Order] ❌ Lỗi kết nối Elasticsearch: {str(e)}")
+        print(f"[Worker Order] Elasticsearch connection error: {str(e)}")
     except Exception as e:
-        es_result = {"error": f"Lỗi không xác định: {str(e)}"}
+        es_result = {"error": f"Unknown error: {str(e)}"}
         infrastructure_error = True
-        print(f"[Worker Order] ❌ Exception: {str(e)}")
+        print(f"[Worker Order] Exception: {str(e)}")
     if infrastructure_error:
-        # NACK + requeue=False → RabbitMQ chuyển sang order_dlq
+        # NACK + requeue=False -> RabbitMQ routes to order_dlq
         ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
-        print("[Worker Order] ⚠️  Message đã chuyển vào Dead Letter Queue (order_dlq).")
+        print("[Worker Order] Message routed to Dead Letter Queue (order_dlq).")
         return
-    # Trường hợp bình thường (kể cả "không tìm thấy đơn") → ACK + trả về Master
+    
     response_payload = {
         "dispute_id": dispute_id,
         "worker":     "Worker_Order_Elasticsearch",
@@ -71,30 +71,30 @@ def callback(ch, method, properties, body):
         body=json.dumps(response_payload, ensure_ascii=False),
     )
     ch.basic_ack(delivery_tag=method.delivery_tag)
-    print("[Worker Order] ✓ Đã gửi response về Master.")
+    print("[Worker Order] Response sent to Master.")
 def connect_with_retry():
     """
-    FIX (v3, mục 1): Retry loop khi khởi động kết nối RabbitMQ.
-    Trước đây nếu RabbitMQ chưa sẵn sàng (Docker container khởi động chậm),
-    worker crash ngay lập tức. Giờ thử lại WORKER_MAX_RETRIES lần với delay
-    WORKER_RETRY_DELAY giữa mỗi lần.
+    FIX (v3, point 1): Retry loop for RabbitMQ connection on startup.
+    Previously, if RabbitMQ was not ready (Docker container starting slowly),
+    the worker crashed immediately. Now it retries WORKER_MAX_RETRIES times
+    with WORKER_RETRY_DELAY seconds between each attempt.
     """
     for attempt in range(1, WORKER_MAX_RETRIES + 1):
         try:
-            print(f"[Worker Order] 🔧 Kết nối RabbitMQ (lần {attempt}/{WORKER_MAX_RETRIES})...")
+            print(f"[Worker Order] Connecting to RabbitMQ (attempt {attempt}/{WORKER_MAX_RETRIES})...")
             connection, channel = get_rabbitmq_channel()
-            print("[Worker Order] ✅ Kết nối RabbitMQ thành công.")
+            print("[Worker Order] RabbitMQ connection successful.")
             return connection, channel
         except Exception as e:
-            print(f"[Worker Order] ❌ Lần {attempt} thất bại: {str(e)}")
+            print(f"[Worker Order] Attempt {attempt} failed: {str(e)}")
             if attempt < WORKER_MAX_RETRIES:
-                print(f"[Worker Order] ⏳ Thử lại sau {WORKER_RETRY_DELAY}s...")
+                print(f"[Worker Order] Retrying in {WORKER_RETRY_DELAY}s...")
                 time.sleep(WORKER_RETRY_DELAY)
             else:
                 raise RuntimeError(
-                    f"Không thể kết nối RabbitMQ sau {WORKER_MAX_RETRIES} lần thử."
+                    f"Could not connect to RabbitMQ after {WORKER_MAX_RETRIES} attempts."
                 ) from e
-# Khởi động worker với retry
+
 connection, channel = connect_with_retry()
 channel.basic_qos(prefetch_count=1)
 channel.basic_consume(
@@ -102,5 +102,5 @@ channel.basic_consume(
     on_message_callback=callback,
     auto_ack=False,
 )
-print("[*] Worker Order (Elasticsearch) đã sẵn sàng. Đang chờ message từ RabbitMQ...")
+print("[*] Worker Order (Elasticsearch) is ready. Waiting for messages from RabbitMQ...")
 channel.start_consuming()
